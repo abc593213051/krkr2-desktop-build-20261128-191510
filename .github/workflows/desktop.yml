@@ -1,0 +1,100 @@
+name: KrKr2 Desktop Windows prototype
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.act/vcpkg
+      VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.2'
+          cache: false
+      - name: Fetch matching upstream revision and apply desktop patch
+        shell: pwsh
+        run: |
+          git -c core.autocrlf=false clone https://github.com/2468785842/krkr2.git upstream
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C upstream checkout --detach 6542a12
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C upstream rev-parse HEAD
+          python patches/apply.py upstream
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C upstream diff --stat
+      - name: Install Windows build dependencies
+        shell: pwsh
+        run: |
+          $zip = "$env:TEMP/winflexbison.zip"
+          Invoke-WebRequest 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath 'C:\winflexbison' -Force
+          'C:\winflexbison' | Out-File -Append -Encoding ascii $env:GITHUB_PATH
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE/vcpkg-cache" | Out-Null
+          git clone https://github.com/microsoft/vcpkg.git "$env:VCPKG_ROOT"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: krkr2-desktop-6542a12-${{ runner.os }}-${{ hashFiles('upstream/vcpkg.json','upstream/vcpkg-configuration.json') }}
+      - name: Compile actual emulator
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          cmake --preset='Windows Release Config' -DENABLE_TESTS=ON -DBUILD_TOOLS=OFF -DKRKR2_ENABLE_UI_TEST_DRIVER=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build --preset='Windows Release Build' --target krkr2 cocos_window_tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir out/windows/release -R '^cocos (window|pointer|focus|text)' --output-on-failure --no-tests=error
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Embed and verify native DPI manifest
+        shell: pwsh
+        run: |
+          ./patches/manifest.ps1 -Exe upstream/out/windows/release/bin/krkr2/krkr2.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package installer with rebuilt engine
+        shell: pwsh
+        run: |
+          $env:GO111MODULE='off'
+          $env:GOOS='windows'
+          $env:GOARCH='amd64'
+          Copy-Item installer/launcher.go.txt installer/launcher_build.go
+          go build -ldflags '-H windowsgui -s -w' -o installer/launcher.exe installer/launcher_build.go
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python installer/package.py upstream/out/windows/release/bin/krkr2 installer/launcher.exe installer/payload.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location installer
+          go build -ldflags '-H windowsgui -s -w' -o ../Install_KrKr2_Desktop.exe main_windows.go install.go icon.go
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          Get-FileHash Install_KrKr2_Desktop.exe -Algorithm SHA256 | Format-List | Out-File SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KrKr2-Desktop-Installer
+          path: |
+            Install_KrKr2_Desktop.exe
+            SHA256.txt
+            upstream/LICENSE
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KrKr2-Desktop-Runtime
+          path: |
+            upstream/out/windows/release/bin/krkr2/**
+            !upstream/out/windows/release/bin/krkr2/**/*.pdb
+            !upstream/out/windows/release/bin/krkr2/**/*.ilk
+          if-no-files-found: error
