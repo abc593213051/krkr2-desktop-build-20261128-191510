@@ -127,8 +127,11 @@ replace(window,'    in_mode_ = false;\n}', '''    in_mode_ = false;
 # Patch the pinned Cocos dependency itself: the Windows resize notification must
 # never request another OS resize; the Retina heuristic is Mac-specific.
 port='vcpkg/ports/cocos2dx/portfile.cmake'
-replace(port,'        patch/fix-desktop-unicode-input.patch','        patch/fix-desktop-unicode-input.patch\n        patch/desktop-win-resize.patch')
-shutil.copyfile(patch/'desktop-win-resize.patch',root/'vcpkg/ports/cocos2dx/patch/desktop-win-resize.patch')
+# Apply the desktop edits after archive extraction, rather than relying on a
+# multi-line git hunk that breaks when earlier port patches change whitespace.
+replace(port, 'file(COPY "${CMAKE_CURRENT_LIST_DIR}/cocos2dx-config.cmake.in"',
+        'if(VCPKG_TARGET_IS_WINDOWS)\n    include("${CMAKE_CURRENT_LIST_DIR}/patch/desktop-win-resize.cmake")\nendif()\nfile(COPY "${CMAKE_CURRENT_LIST_DIR}/cocos2dx-config.cmake.in"')
+shutil.copyfile(patch/'desktop-win-resize.cmake',root/'vcpkg/ports/cocos2dx/patch/desktop-win-resize.cmake')
 
 for rel,text in files.items():
     (root/rel).write_text(text,encoding='utf-8',newline='\n')
