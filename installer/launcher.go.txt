@@ -17,35 +17,8 @@ type config struct {
  EngineArgs []string `json:"engine_args"`
 }
 
-var (
- user32                = syscall.NewLazyDLL("user32.dll")
- procMessageBoxW       = user32.NewProc("MessageBoxW")
- procEnumWindows       = user32.NewProc("EnumWindows")
- procGetWindowThreadPID= user32.NewProc("GetWindowThreadProcessId")
- procIsWindowVisible   = user32.NewProc("IsWindowVisible")
- procGetWindowRect     = user32.NewProc("GetWindowRect")
- procGetClientRect     = user32.NewProc("GetClientRect")
- procGetAncestor       = user32.NewProc("GetAncestor")
- procGetShellWindow    = user32.NewProc("GetShellWindow")
- procMonitorFromWindow = user32.NewProc("MonitorFromWindow")
- procGetMonitorInfoW   = user32.NewProc("GetMonitorInfoW")
- procSetWindowPos      = user32.NewProc("SetWindowPos")
-)
-
-type rect struct{ Left, Top, Right, Bottom int32 }
-type monitorInfo struct {
- CbSize    uint32
- RcMonitor rect
- RcWork    rect
- DwFlags   uint32
-}
-
-const (
- gaRoot = 2
- monitorDefaultTONEAREST = 2
- swpNoZOrder = 0x0004
- swpNoActivate = 0x0010
-)
+var user32 = syscall.NewLazyDLL("user32.dll")
+var procMessageBoxW = user32.NewProc("MessageBoxW")
 
 func alert(s string) {
  msg,_ := syscall.UTF16PtrFromString(s)
@@ -53,80 +26,6 @@ func alert(s string) {
  procMessageBoxW.Call(0, uintptr(unsafe.Pointer(msg)), uintptr(unsafe.Pointer(title)), 0x10)
 }
 func resolve(root,p string) string { if filepath.IsAbs(p) {return filepath.Clean(p)}; return filepath.Join(root,p) }
-
-func findMainWindow(pid uint32) uintptr {
- shell,_,_ := procGetShellWindow.Call()
- var found uintptr
- cb := syscall.NewCallback(func(hwnd, lparam uintptr) uintptr {
-  if hwnd == shell { return 1 }
-  vis,_,_ := procIsWindowVisible.Call(hwnd)
-  if vis == 0 { return 1 }
-  root,_,_ := procGetAncestor.Call(hwnd, gaRoot)
-  if root != hwnd { return 1 }
-  var wp uint32
-  procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&wp)))
-  if wp == pid {
-   found = hwnd
-   return 0
-  }
-  return 1
- })
- procEnumWindows.Call(cb, 0)
- return found
-}
-
-func autoResize(pid int, log *os.File) {
- deadline := time.Now().Add(20 * time.Second)
- upid := uint32(pid)
- for time.Now().Before(deadline) {
-  hwnd := findMainWindow(upid)
-  if hwnd != 0 {
-   var wr, cr rect
-   if r,_,_ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); r == 0 {
-    return
-   }
-   if r,_,_ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr))); r == 0 {
-    return
-   }
-   ww := int(wr.Right - wr.Left)
-   wh := int(wr.Bottom - wr.Top)
-   cw := int(cr.Right - cr.Left)
-   ch := int(cr.Bottom - cr.Top)
-   if ww <= 0 || wh <= 0 || cw <= 0 || ch <= 0 {
-    return
-   }
-   mon,_,_ := procMonitorFromWindow.Call(hwnd, monitorDefaultTONEAREST)
-   mi := monitorInfo{CbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
-   if mon == 0 || func() bool { r,_,_ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); return r != 0 }() == false {
-    return
-   }
-   workW := int(mi.RcWork.Right - mi.RcWork.Left)
-   workH := int(mi.RcWork.Bottom - mi.RcWork.Top)
-   if workW <= 0 || workH <= 0 {
-    return
-   }
-   scaleX := 0.82 * float64(workW) / float64(cw)
-   scaleY := 0.82 * float64(workH) / float64(ch)
-   scale := scaleX
-   if scaleY < scale { scale = scaleY }
-   if scale < 1.15 {
-    if log != nil { fmt.Fprintf(log, "AutoResize: leaving window unchanged; client=%dx%d work=%dx%d scale=%.2f\n", cw, ch, workW, workH, scale) }
-    return
-   }
-   nw := int(float64(ww) * scale)
-   nh := int(float64(wh) * scale)
-   if nw > int(0.92*float64(workW)) { nw = int(0.92 * float64(workW)) }
-   if nh > int(0.92*float64(workH)) { nh = int(0.92 * float64(workH)) }
-   x := int(mi.RcWork.Left) + (workW - nw)/2
-   y := int(mi.RcWork.Top) + (workH - nh)/2
-   procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(nw), uintptr(nh), swpNoZOrder|swpNoActivate)
-   if log != nil { fmt.Fprintf(log, "AutoResize: hwnd=%#x client=%dx%d window=%dx%d => %dx%d at %d,%d work=%dx%d scale=%.2f\n", hwnd, cw, ch, ww, wh, nw, nh, x, y, workW, workH, scale) }
-   return
-  }
-  time.Sleep(150 * time.Millisecond)
- }
- if log != nil { fmt.Fprintln(log, "AutoResize: main window not found before timeout") }
-}
 
 func run() error {
  self,err:=os.Executable(); if err!=nil{return err}; root:=filepath.Dir(self)
@@ -143,7 +42,7 @@ func run() error {
  fmt.Fprintf(log,"%s\nRuntime: %s\nTarget: %s\nArguments: %q\n",time.Now().Format(time.RFC3339),runtime,target,args)
  cmd.Stdout=log;cmd.Stderr=log
  if err:=cmd.Start(); err!=nil { return fmt.Errorf("KrKr2 failed to start: %v\n\nSee %s",err,logPath) }
- autoResize(cmd.Process.Pid, log)
+ fmt.Fprintln(log, "Desktop revision 2: engine owns window sizing; external AutoResize disabled")
  err=cmd.Wait();if err!=nil{fmt.Fprintf(log,"\nRuntime exit: %v\n",err);return fmt.Errorf("KrKr2 exited with an error: %v\n\nSee %s",err,logPath)}
  fmt.Fprintln(log,"\nRuntime exited normally.");return nil
 }

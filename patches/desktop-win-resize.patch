@@ -1,0 +1,40 @@
+--- a/cocos/platform/desktop/CCGLViewImpl-desktop.cpp
++++ b/cocos/platform/desktop/CCGLViewImpl-desktop.cpp
+@@ -672,3 +672,11 @@
+-void GLViewImpl::onGLFWMouseCallBack(GLFWwindow* /*window*/, int button, int action, int /*modify*/)
++void GLViewImpl::onGLFWMouseCallBack(GLFWwindow* window, int button, int action, int /*modify*/)
+ {
++#if (CC_TARGET_PLATFORM == CC_PLATFORM_WIN32)
++    // A non-client resize or menu interaction can move the client origin
++    // without a cursor-motion event. Sample the current client coordinates.
++    double clientX = 0.0, clientY = 0.0;
++    glfwGetCursorPos(window, &clientX, &clientY);
++    _mouseX = static_cast<float>(clientX) / _frameZoomFactor;
++    _mouseY = static_cast<float>(clientY) / _frameZoomFactor;
++#endif
+     if(GLFW_MOUSE_BUTTON_LEFT == button)
+@@ -824,3 +832,9 @@
+ void GLViewImpl::onGLFWframebuffersize(GLFWwindow* window, int w, int h)
+ {
++#if (CC_TARGET_PLATFORM == CC_PLATFORM_WIN32)
++    // Retina detection must not resize a Windows window. The window-size
++    // callback owns the viewport update; framebuffer notifications can arrive
++    // before the corresponding client-size notification.
++    return;
++#endif
+     float frameSizeW = _screenSize.width;
+@@ -854,8 +868,14 @@
+         Size baseDesignSize = _designResolutionSize;
+         ResolutionPolicy baseResolutionPolicy = _resolutionPolicy;
+         int frameWidth = width / _frameZoomFactor;
+         int frameHeight = height / _frameZoomFactor;
++#if (CC_TARGET_PLATFORM == CC_PLATFORM_WIN32)
++        // Update the logical viewport without feeding glfwSetWindowSize back
++        // into WM_SIZE. Native menu bars change the non-client geometry.
++        GLView::setFrameSize(frameWidth, frameHeight);
++#else
+         setFrameSize(frameWidth, frameHeight);
++#endif
+         setDesignResolutionSize(baseDesignSize.width, baseDesignSize.height, baseResolutionPolicy);
+         Director::getInstance()->setViewport();
+         Director::getInstance()->getEventDispatcher()->dispatchCustomEvent(GLViewImpl::EVENT_WINDOW_RESIZED, nullptr);

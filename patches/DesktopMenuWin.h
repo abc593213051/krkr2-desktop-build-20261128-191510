@@ -5,6 +5,7 @@
 #include <vector>
 #include <utility>
 #include <cstdint>
+#include <cstdio>
 #include "MenuItemIntf.h"
 
 iTJSDispatch2 *TVPGetMenuDispatch(tTVInteger hWnd);
@@ -26,7 +27,7 @@ struct State {
     HWND hwnd = nullptr;
     WNDPROC previous = nullptr;
     HMENU bar = nullptr;
-    bool tracking = false;
+    bool tracking = false, sizing = false, blocked = false, dispatching = false;
     bool dirty = true;
     std::uintptr_t root = 0;
     std::vector<Entry> tree, commands;
@@ -71,6 +72,7 @@ inline std::vector<Entry> snapshot(tTJSNI_MenuItem *parent, std::vector<size_t> 
         e.checked = item->GetChecked();
         e.radio = item->GetRadio();
         e.separator = caption == TJS_W("-");
+        if(depth == 0 && e.separator) continue;
         e.children = snapshot(item, e.path, e.enabled, depth + 1);
         // A submenu containing only invisible children is not an actionable leaf.
         if(!item->GetChildren().empty() && e.children.empty()) e.enabled = false;
@@ -112,20 +114,32 @@ inline LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) 
     auto &s = state();
     auto previous = s.previous;
     if(message == WM_ENTERMENULOOP) s.tracking = true;
-    if(message == WM_EXITMENULOOP) { s.tracking = false; s.dirty = true; }
+    if(message == WM_EXITMENULOOP) s.tracking = false;
+    if(message == WM_ENTERSIZEMOVE) s.sizing = true;
+    if(message == WM_EXITSIZEMOVE) s.sizing = false;
+    if(message == WM_GETMINMAXINFO) {
+        LRESULT result = previous ? CallWindowProcW(previous, hwnd, message, w, l)
+                                  : DefWindowProcW(hwnd, message, w, l);
+        auto *limits = reinterpret_cast<MINMAXINFO *>(l);
+        if(limits) {
+            if(limits->ptMinTrackSize.x < 420) limits->ptMinTrackSize.x = 420;
+            if(limits->ptMinTrackSize.y < 320) limits->ptMinTrackSize.y = 320;
+        }
+        return result;
+    }
     if(message == WM_COMMAND && l == 0 && HIWORD(w) == 0) {
         UINT id = LOWORD(w);
         if(id >= firstId && id - firstId < s.commands.size()) {
             // Queue, don't execute game code from inside the OS callback.
             const auto &entry = s.commands[id - firstId];
-            if(entry.enabled) s.pending.push_back(entry);
+            if(entry.enabled && !s.blocked && !s.dispatching) s.pending.push_back(entry);
             return 0;
         }
     }
-    if(message == WM_DPICHANGED) s.dirty = true;
+    // Let GLFW handle WM_DPICHANGED; avoid rebuilding the menu for a DPI change.
     if(message == WM_NCDESTROY) {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(previous));
-        if(s.bar) { SetMenu(hwnd, nullptr); DestroyMenu(s.bar); }
+        // Windows destroys the attached menu when the host is destroyed.
         s = State{};
     }
     return previous ? CallWindowProcW(previous, hwnd, message, w, l)
@@ -157,21 +171,69 @@ inline void update(HWND hwnd, bool allowCommands) {
         if(!previous) return;
         s.hwnd = hwnd; s.previous = previous; s.dirty = true;
     }
-    if(s.tracking) return;
+    if(s.tracking || s.sizing) return;
+    // Keep the same bar attached during modal windows or emulator forms.
+    // Detaching it changes the Win32 client height and invalidates hit targets.
+    if(!allowCommands || s.dispatching) {
+        s.pending.clear();
+        if(s.bar && !s.blocked) {
+            for(int i = 0; i < GetMenuItemCount(s.bar); ++i)
+                EnableMenuItem(s.bar, i, MF_BYPOSITION | MF_GRAYED);
+            s.blocked = true;
+            DrawMenuBar(hwnd);
+        }
+        return;
+    }
     auto *root = activeRoot();
     auto rootId = reinterpret_cast<std::uintptr_t>(root);
     auto pending = std::move(s.pending); s.pending.clear();
-    if(rootId == s.root && allowCommands && !pending.empty()) {
-        // Only one command per frame; re-resolve the active window next frame.
-        dispatch(root, pending.front());
-        root = activeRoot(); rootId = reinterpret_cast<std::uintptr_t>(root);
+    if(rootId == s.root && !pending.empty() && !s.blocked) {
+        // Use the application's user-message queue, like the upstream Exit button.
+        const Entry entry = pending.front();
+        s.dispatching = true;
+        if(s.bar && !s.blocked) {
+            for(int i = 0; i < GetMenuItemCount(s.bar); ++i)
+                EnableMenuItem(s.bar, i, MF_BYPOSITION | MF_GRAYED);
+            s.blocked = true;
+            DrawMenuBar(hwnd);
+        }
+        std::fputs("Desktop r2: menu queued\n", stderr); std::fflush(stderr);
+        ::Application->PostUserMessage([entry, rootId]() {
+            struct Reset { ~Reset() { state().dispatching = false; } } reset;
+            auto *layer = TVPWindowLayer::_currentWindowLayer;
+            if(!layer || layer->in_mode_) return;
+            auto *current = activeRoot();
+            if(reinterpret_cast<std::uintptr_t>(current) == rootId) {
+                std::fputs("Desktop r2: menu dispatched\n", stderr); std::fflush(stderr);
+                dispatch(current, entry);
+                std::fputs("Desktop r2: menu returned\n", stderr); std::fflush(stderr);
+            }
+        });
+        return;
     }
-    std::vector<Entry> tree;
-    // A native menu is not installed on a borderless/fullscreen host.
+    // Some games switch to a dialog window with no menu. Retain the last bar
+    // disabled until the original window becomes active again.
     const auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    if(root && root->GetVisible() && (style & WS_CAPTION))
-        tree = snapshot(root, {}, allowCommands && root->GetEnabled());
-    if(!s.dirty && rootId == s.root && tree == s.tree) return;
+    if(!(style & WS_CAPTION)) return;
+    std::vector<Entry> tree;
+    if(root && root->GetVisible()) tree = snapshot(root, {}, root->GetEnabled());
+    if(tree.empty() && s.bar) {
+        if(!s.blocked) {
+            for(int i = 0; i < GetMenuItemCount(s.bar); ++i)
+                EnableMenuItem(s.bar, i, MF_BYPOSITION | MF_GRAYED);
+            s.blocked = true; DrawMenuBar(hwnd);
+        }
+        return;
+    }
+    if(!s.dirty && rootId == s.root && tree == s.tree && GetMenu(hwnd) == s.bar) {
+        if(s.blocked && s.bar) {
+            for(size_t i = 0; i < s.tree.size(); ++i)
+                EnableMenuItem(s.bar, static_cast<UINT>(i), MF_BYPOSITION |
+                    (s.tree[i].enabled ? MF_ENABLED : MF_GRAYED));
+            s.blocked = false; DrawMenuBar(hwnd);
+        }
+        return;
+    }
     HMENU next = tree.empty() ? nullptr : CreateMenu();
     std::vector<Entry> commands;
     if(!tree.empty() && (!next || !appendTree(next, tree, commands, true))) {
@@ -181,7 +243,7 @@ inline void update(HWND hwnd, bool allowCommands) {
     if(!SetMenu(hwnd, next)) { if(next) DestroyMenu(next); return; }
     if(s.bar) DestroyMenu(s.bar);
     s.bar = next; s.commands = std::move(commands); s.tree = std::move(tree);
-    s.root = rootId; s.dirty = false;
+    s.root = rootId; s.dirty = false; s.blocked = false;
     DrawMenuBar(hwnd);
 }
 } // namespace krkr_desktop_menu

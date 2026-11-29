@@ -43,7 +43,8 @@ replace(scene,'    ::Application->Run();\n', '''    ::Application->Run();
         // Do not invoke script menu commands while a Cocos form is active.
         if(_gameMenu && UINode)
             krkr_desktop_menu::update(view->getWin32Window(),
-                UINode->getChildrenCount() == 0 && !TVPWindowLayer::_windowMgrOverlay);
+                UINode->getChildrenCount() == 0 && !TVPWindowLayer::_windowMgrOverlay &&
+                TVPWindowLayer::_currentWindowLayer && !TVPWindowLayer::_currentWindowLayer->in_mode_);
     }
 #endif
 ''')
@@ -56,6 +57,7 @@ replace(scene,'    return 0.35f;', '''    // Aim for 20 device-independent pixel
         if(fn) { const UINT v = fn(hwnd); if(v) dpi = v; }
     }
     const float width = designSize.width;
+    if(!(width > 0.f) || !(glview->getFrameSize().height > 0.f)) return 0.35f;
     const float pixelScale = (std::max)(0.01f, glview->getScaleX());
     const float nominal = (std::max)(1.f, 64.f * width / 640.f * pixelScale);
     return (std::max)(0.025f, (std::min)(1.f, (20.f * dpi / 96.f) / nominal));''')
@@ -74,7 +76,60 @@ replace(main,'    UNREFERENCED_PARAMETER(hPrevInstance);','''    // Explicit pro
     if(dpiContext) dpiContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
     else SetProcessDPIAware();
     UNREFERENCED_PARAMETER(hPrevInstance);''')
-# Use original Cocos startup size; the portable launcher already has a working enlarge/center step.
+# Let GLFW create and own the resizable window. Do not manipulate its style externally.
+app='cpp/core/environ/cocos2d/AppDelegate.cpp'
+replace(app,'''        glview = cocos2d::GLViewImpl::createWithRect(
+            "krkr2",
+            cocos2d::Rect(0, 0, designResolutionSize.width,
+                          designResolutionSize.height));''','''        #if CC_TARGET_PLATFORM == CC_PLATFORM_WIN32
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const auto dpiFn = reinterpret_cast<UINT (WINAPI *)()>(GetProcAddress(
+            GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
+        const float dpi = dpiFn ? static_cast<float>(dpiFn()) : 96.f;
+        float w = 1280.f * dpi / 96.f;
+        if(work.right > work.left && work.bottom > work.top) {
+            const float maxW = (work.right - work.left) * 0.80f;
+            const float maxH = (work.bottom - work.top) * 0.80f * 1.5f;
+            if(w > maxW) w = maxW;
+            if(w > maxH) w = maxH;
+        }
+        glview = cocos2d::GLViewImpl::createWithRect("krkr2",
+            cocos2d::Rect(0, 0, w, w / 1.5f), 1.0f, true);
+        #else
+        glview = cocos2d::GLViewImpl::createWithRect(
+            "krkr2",
+            cocos2d::Rect(0, 0, designResolutionSize.width,
+                          designResolutionSize.height));
+        #endif''')
+replace(app,'''#if CC_TARGET_PLATFORM == CC_PLATFORM_WIN32
+        if(HWND hwnd = glview->getWin32Window()) {
+            // 添加可调节边框和最大化按钮
+            LONG style = GetWindowLong(hwnd, GWL_STYLE);
+            style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+            SetWindowLong(hwnd, GWL_STYLE, style);
+        }
+#endif''', '')
+# Trace modal entry/exit for diagnosing unresponsive confirmation windows.
+window='cpp/core/environ/impl/TVPWindow.cpp'
+replace(window,'#include "TVPWindow.h"','#include "TVPWindow.h"\n#include <cstdio>')
+replace(window,'void TVPWindowLayer::ShowWindowAsModal() {','''void TVPWindowLayer::ShowWindowAsModal() {
+#ifdef _WIN32
+    std::fputs("Desktop r2: modal entered\\n", stderr);
+    std::fflush(stderr);
+#endif''')
+replace(window,'    in_mode_ = false;\n}', '''    in_mode_ = false;
+#ifdef _WIN32
+    std::fprintf(stderr, "Desktop r2: modal exited (result=%d)\\n", modal_result_);
+    std::fflush(stderr);
+#endif
+}''')
+# Patch the pinned Cocos dependency itself: the Windows resize notification must
+# never request another OS resize; the Retina heuristic is Mac-specific.
+port='vcpkg/ports/cocos2dx/portfile.cmake'
+replace(port,'        patch/fix-desktop-unicode-input.patch','        patch/fix-desktop-unicode-input.patch\n        patch/desktop-win-resize.patch')
+shutil.copyfile(patch/'desktop-win-resize.patch',root/'vcpkg/ports/cocos2dx/patch/desktop-win-resize.patch')
+
 for rel,text in files.items():
     (root/rel).write_text(text,encoding='utf-8',newline='\n')
 shutil.copyfile(patch/'DesktopMenuWin.h',root/'cpp/core/environ/cocos2d/DesktopMenuWin.h')
