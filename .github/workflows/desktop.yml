@@ -10,7 +10,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 350
     env:
-      VCPKG_ROOT: ${{ github.workspace }}/.act/vcpkg
+      VCPKG_ROOT: D:/vcpkg
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg-cache,readwrite'
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +60,7 @@ jobs:
         working-directory: upstream
         shell: pwsh
         run: |
-          cmake --preset='Windows Release Config' -DENABLE_TESTS=ON -DBUILD_TOOLS=OFF -DKRKR2_ENABLE_UI_TEST_DRIVER=OFF
+          cmake --preset='Windows Release Config' -DENABLE_TESTS=ON -DBUILD_TOOLS=OFF -DKRKR2_ENABLE_UI_TEST_DRIVER=OFF -DVCPKG_INSTALLED_DIR=D:/vinstalled
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build --preset='Windows Release Build' --target krkr2 cocos_window_tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
