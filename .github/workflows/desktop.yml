@@ -17,6 +17,11 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: amd64
+      - name: Normalize and export VCPKG_ROOT
+        shell: pwsh
+        run: |
+          $normalized = "${{ github.workspace }}/.act/vcpkg" -replace '\\', '/'
+          "VCPKG_ROOT=$normalized" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
